@@ -212,6 +212,91 @@ func testCacheSerialization(creator: (() -> any KVCache)) async throws {
     assertArraysClose(restored.state, cache.state)
 }
 
+// MARK: - ArraysCache prefill metadata (prepare/advance/finalize/makeMask)
+
+@Test func testArraysCacheAdvanceDecrementsLengths() {
+    let cache = MambaCache()
+    cache.prepare(lengths: [3, 5, 2])
+    #expect(cache.lengths != nil)
+    #expect(cache.lengths!.asArray(Int32.self) == [3, 5, 2])
+
+    cache.advance(2)
+    #expect(cache.lengths!.asArray(Int32.self) == [1, 3, 0])
+    #expect(cache.offset == 0, "advance() must not touch offset")
+
+    cache.advance(1)
+    #expect(cache.lengths!.asArray(Int32.self) == [0, 2, -1])
+    #expect(cache.offset == 0)
+}
+
+@Test func testArraysCacheAdvanceDecrementsLeftPadding() {
+    let cache = MambaCache(leftPadding: [2, 4])
+    cache.advance(1)
+    #expect(cache.leftPadding!.asArray(Int32.self) == [1, 3])
+    cache.advance(1)
+    #expect(cache.leftPadding!.asArray(Int32.self) == [0, 2])
+}
+
+@Test func testArraysCacheAdvanceWithoutMetadataIsNoop() {
+    let cache = MambaCache()
+    cache.advance(7)
+    #expect(cache.lengths == nil)
+    #expect(cache.leftPadding == nil)
+    #expect(cache.offset == 0)
+}
+
+@Test func testArraysCacheFinalizeClearsLengthsAndPadding() {
+    let cache = MambaCache(leftPadding: [1, 0])
+    cache.prepare(lengths: [3, 5])
+    cache.advance(1)
+    #expect(cache.lengths != nil)
+    #expect(cache.leftPadding != nil)
+
+    cache.finalize()
+    #expect(cache.lengths == nil)
+    #expect(cache.leftPadding == nil)
+}
+
+@Test func testArraysCacheCopyPropagatesPrefillMetadata() {
+    let cache = MambaCache(leftPadding: [2, 0])
+    cache.prepare(lengths: [4, 6])
+    cache[0] = MLXArray.zeros([2, 3, 8])
+
+    let dup = cache.copy() as! MambaCache
+    #expect(dup.lengths != nil)
+    #expect(dup.lengths!.asArray(Int32.self) == [4, 6])
+    #expect(dup.leftPadding != nil)
+    #expect(dup.leftPadding!.asArray(Int32.self) == [2, 0])
+}
+
+@Test func testArraysCacheMakeMaskReturnsNilWhenNoMetadata() {
+    let cache = MambaCache()
+    #expect(cache.makeMask(N: 5) == nil)
+}
+
+@Test func testArraysCacheMakeMaskHonorsLengths() {
+    let cache = MambaCache()
+    cache.prepare(lengths: [3, 5])
+    let mask = try! #require(cache.makeMask(N: 6))
+    #expect(mask.shape == [2, 6])
+    // pos < lengths[:, None]: row 0 = [T,T,T,F,F,F]; row 1 = [T,T,T,T,T,F]
+    let expected = MLXArray(
+        [true, true, true, false, false, false, true, true, true, true, true, false]
+    ).reshaped(2, 6)
+    #expect((mask .== expected).all().item(Bool.self))
+}
+
+@Test func testArraysCacheMakeMaskHonorsLeftPadding() {
+    let cache = MambaCache(leftPadding: [2, 0])
+    let mask = try! #require(cache.makeMask(N: 4))
+    #expect(mask.shape == [2, 4])
+    // pos >= leftPadding[:, None]: row 0 starts at idx 2, row 1 starts at idx 0
+    let expected = MLXArray(
+        [false, false, true, true, true, true, true, true]
+    ).reshaped(2, 4)
+    #expect((mask .== expected).all().item(Bool.self))
+}
+
 /// Verify that copy() produces an independent cache: same type, same state,
 /// but mutating the copy does not affect the original.
 @Test(

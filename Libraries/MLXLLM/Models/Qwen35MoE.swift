@@ -56,18 +56,23 @@ public class Qwen35MoEModel: Qwen35Model {
         for l in 0 ..< languageModel.configuration.hiddenLayers {
             let prefix = "language_model.model.layers.\(l).mlp"
             let gateUpKey = "\(prefix).experts.gate_up_proj"
-            if let gateUp = newWeights[gateUpKey] {
-                newWeights[gateUpKey] = nil
-                let mid = gateUp.dim(-2) / 2
-                newWeights["\(prefix).switch_mlp.gate_proj.weight"] =
-                    gateUp[.ellipsis, ..<mid, 0...]
-                newWeights["\(prefix).switch_mlp.up_proj.weight"] =
-                    gateUp[.ellipsis, mid..., 0...]
-                if let downProj = newWeights["\(prefix).experts.down_proj"] {
-                    newWeights["\(prefix).experts.down_proj"] = nil
-                    newWeights["\(prefix).switch_mlp.down_proj.weight"] = downProj
-                }
+            guard let gateUp = newWeights[gateUpKey] else { continue }
+
+            newWeights[gateUpKey] = nil
+            let mid = gateUp.dim(-2) / 2
+            newWeights["\(prefix).switch_mlp.gate_proj.weight"] =
+                gateUp[.ellipsis, ..<mid, 0...]
+            newWeights["\(prefix).switch_mlp.up_proj.weight"] =
+                gateUp[.ellipsis, mid..., 0...]
+
+            let downProjKey = "\(prefix).experts.down_proj"
+            guard let downProj = newWeights[downProjKey] else {
+                fatalError(
+                    "Qwen35MoE checkpoint malformed: layer \(l) has \(gateUpKey) but is missing \(downProjKey)"
+                )
             }
+            newWeights[downProjKey] = nil
+            newWeights["\(prefix).switch_mlp.down_proj.weight"] = downProj
         }
 
         return languageModel.sanitize(weights: newWeights)

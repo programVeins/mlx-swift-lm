@@ -1084,7 +1084,7 @@ public class ChunkedKVCache: KVCacheSimple {
 /// Base cache for array-based state storage
 public class ArraysCache: BaseKVCache {
     private var cache: [MLXArray?]
-    internal var leftPadding: MLXArray?
+    public internal(set) var leftPadding: MLXArray?
 
     public init(size: Int, leftPadding: [Int]? = nil) {
         self.cache = Array(repeating: nil, count: size)
@@ -1118,6 +1118,7 @@ public class ArraysCache: BaseKVCache {
         }
         new.offset = self.offset
         new.leftPadding = self.leftPadding
+        new.lengths = self.lengths
         return new
     }
 
@@ -1140,13 +1141,48 @@ public class ArraysCache: BaseKVCache {
         leftPadding = nil
     }
 
-    /// Create attention mask based on left padding
+    /// Create an SSM/conv attention mask.
+    ///
+    /// - if `leftPadding` is set, return `arange(N) >= leftPadding[:, None]`;
+    /// - else if `lengths` is set (mid-prefill batched rollout), return
+    ///   `arange(N) < lengths[:, None]`;
+    /// - else return nil (the common single-prompt greedy path).
     public func makeMask(N: Int) -> MLXArray? {
-        if cache[0] == nil, let leftPadding = leftPadding {
+        if let leftPadding {
             return MLXArray(0 ..< N) .>= leftPadding[0..., .newAxis]
+        } else if let lengths {
+            return MLXArray(0 ..< N) .< lengths[0..., .newAxis]
         } else {
             return nil
         }
+    }
+
+    /// Per-batch remaining-length counter. Set via `prepare(lengths:)` and
+    /// decremented by `advance(_:)`. Used by hybrid models (Qwen3.5, Qwen3-Next)
+    /// to drive length-aware conv-state and SSM-mask updates during batched
+    /// prefill with left-padding.
+    public internal(set) var lengths: MLXArray?
+
+    /// Set the per-batch remaining-length counter ahead of a prefill.
+    public func prepare(lengths: [Int]) {
+        self.lengths = MLXArray(lengths)
+    }
+
+    /// Decrement `lengths` and `leftPadding` by N tokens. No-op when neither
+    /// has been prepared (the common single-prompt greedy-generation path).
+    public func advance(_ N: Int) {
+        if let lengths {
+            self.lengths = lengths - N
+        }
+        if let leftPadding {
+            self.leftPadding = leftPadding - N
+        }
+    }
+
+    /// Reset the in-flight prefill metadata.
+    public func finalize() {
+        self.lengths = nil
+        self.leftPadding = nil
     }
 
     // MARK: - Serialization
@@ -1223,6 +1259,7 @@ public class MambaCache: ArraysCache {
         }
         new.offset = self.offset
         new.leftPadding = self.leftPadding
+        new.lengths = self.lengths
         return new
     }
 }
